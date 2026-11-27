@@ -73,7 +73,7 @@ const std::set<std::string> kCORE_PLUGINS{
 
 const std::set<std::string> kSPCONV_PLUGINS{
   "GetIndicePairs", "GetIndicePairsImplicitGemm", "ImplicitGemm", "IndiceConv",
-  "SubMRulebook",   "SubMConv"};
+  "SubMRulebook",   "SubMConv",                   "SparseRulebook", "SparseConv"};
 
 }  // namespace
 
