@@ -177,7 +177,7 @@ if(BUILD_TESTING)
     add_executable(subm_contract_test test/subm_contract_test.cpp src/subm_contract.cpp)
     target_include_directories(subm_contract_test PRIVATE include)
     target_link_libraries(subm_contract_test PRIVATE
-      TensorRT::nvinfer GTest::gtest_main plugin_build_options)
+      TensorRT::nvinfer CUDA::cudart GTest::gtest_main plugin_build_options)
     add_test(NAME subm_contract_test COMMAND subm_contract_test)
   else()
     message(WARNING "GTest not found: tests will not be built")
