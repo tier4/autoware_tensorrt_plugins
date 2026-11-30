@@ -732,8 +732,16 @@ public:
         "features of rank " + std::to_string(inputs[0].nbDims) + ", weights of rank " +
         std::to_string(inputs[1].nbDims) + "; want 2 and 5");
     }
+    if (inputs[at(Slot::kPointMask)].nbDims != 2) {
+      return fail(
+        "point_mask of rank " + std::to_string(inputs[at(Slot::kPointMask)].nbDims) + "; want 2");
+    }
     out[0].nbDims = 2;
-    out[0].d[0] = inputs[0].d[0];  // submanifold: one row per input point
+    // One row per input point, taken from point_mask [N, 1]. The features have N rows too, but
+    // the builder treats that as another dimension and then keeps index arithmetic that it
+    // folds away when the rows are the rulebook's (PTv3: the Mod / Where of the attention's
+    // patch indices).
+    out[0].d[0] = inputs[at(Slot::kPointMask)].d[0];
     out[0].d[1] = inputs[1].d[0];  // C_out
     return 0;
   }
