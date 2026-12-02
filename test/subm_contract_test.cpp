@@ -13,7 +13,7 @@
 // limitations under the License.
 
 
-// From t4sparse (tests/test_subm_contract.cpp at 19f1167), with the spconv library's own
+// From t4sparse (tests/test_subm_contract.cpp at f0d2a0f), with the spconv library's own
 // refusals added at the end.
 //
 // SubMConv's contract with an exported graph, row by row of the table in
@@ -176,8 +176,8 @@ TEST(SubMContract, EveryTensorHasOneType) {
   io[5] = dyn(vec(kN / 32), DataType::kFLOAT);
   EXPECT_REFUSED(io, kNone) << "a float tile mask";
   io = node(DataType::kHALF, DataType::kHALF);
-  io[6] = dyn(vec(kC), DataType::kINT8);
-  EXPECT_REFUSED(io, kNone) << "an 8-bit bias";
+  io[6] = dyn(vec(kC), DataType::kHALF);
+  EXPECT_REFUSED(io, kNone) << "a bias in the features' type";
 }
 
 // getOutputDataTypes has only the types, and in a weakly typed build the
@@ -203,18 +203,7 @@ TEST(SubMContract, TypesAlone) {
             "float16 features with scale attributes; want int8 or float8e4m3");
   EXPECT_EQ(refused(2, DataType::kINT64, kNone), "pairs is int64; want int32");
   EXPECT_EQ(refused(5, DataType::kFLOAT, kNone), "tile_mask is float32; want int32");
-  for (const subm::Scales& s : {kNone, kIn, kInOut}) {
-    const DataType features = s.input ? DataType::kINT8 : DataType::kHALF;
-    for (const DataType bias : {DataType::kFLOAT, DataType::kHALF, DataType::kBF16}) {
-      DataType in[7];
-      std::copy(ok, ok + 7, in);
-      in[0] = features;
-      in[6] = bias;
-      EXPECT_EQ(subm::type_refusal(in, 7, s).value_or(""), "") << subm::type_name(bias);
-    }
-  }
-  EXPECT_EQ(refused(6, DataType::kINT8, kNone),
-            "bias is int8; want float32, float16 or bfloat16");
+  EXPECT_EQ(refused(6, DataType::kHALF, kNone), "bias is float16; want float32");
   subm::Scales s = kIn;
   s.input = -1.f;
   EXPECT_EQ(refused(0, DataType::kINT8, s), "input_scale is -1; want positive and finite");

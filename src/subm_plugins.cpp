@@ -693,7 +693,7 @@ public:
     if (!activation_of(attrs_.activation)) {
       return fail("activation \"" + attrs_.activation + "\" is not none, relu or leaky_relu");
     }
-    return library_refusal(in[at(Slot::kFeatures)].desc.type, in[at(Slot::kBias)].desc.type);
+    return library_refusal(in[at(Slot::kFeatures)].desc.type);
   }
 
   std::int32_t getOutputDataTypes(
@@ -708,7 +708,7 @@ public:
     if (const auto why = subm::type_refusal(in, num_inputs, attrs_.scales)) {
       return fail(*why);
     }
-    if (library_refusal(in[at(Slot::kFeatures)], in[at(Slot::kBias)]) != 0) {
+    if (library_refusal(in[at(Slot::kFeatures)]) != 0) {
       return -1;
     }
     const std::optional<subm::Mode> mode = subm::mode_for(attrs_.scales);
@@ -761,13 +761,10 @@ public:
     if (!subm::accepts(pos, in_out[pos].desc.type, features, *mode)) {
       return false;
     }
-    if (pos == at(Slot::kBias) && in_out[pos].desc.type == DataType::kBF16) {
-      return false;
-    }
     return pos != 0 || !subm::spconv_refusal(features, attrs_.scales);
   }
 
-  /// Room for the bias in the type the kernels add, when the node carries it in another.
+  /// Room for the bias in float16, the type the float16 kernels add.
   std::size_t getWorkspaceSize(
     const DynamicPluginTensorDesc * inputs, std::int32_t num_inputs,
     const DynamicPluginTensorDesc *, std::int32_t) const noexcept override
@@ -877,19 +874,14 @@ public:
         tv::from_blob(const_cast<void *>(inputs[at(Slot::kMaskArgsort)]), {1, n}, tv::int32, 0);
       tv::Tensor out_features = tv::from_blob(outputs[0], {n, c_out}, out_dtype, 0);
 
+      // The node's bias is float32; the float16 kernels add a float16 one.
       tv::Tensor bias;
-      const DataType bias_type = input_desc[at(Slot::kBias)].type;
       const void * const bias_in = inputs[at(Slot::kBias)];
-      if ((bias_type == DataType::kFLOAT) == (bias_dtype == tv::float32)) {
+      if (bias_dtype == tv::float32) {
         bias = tv::from_blob(const_cast<void *>(bias_in), {c_out}, bias_dtype, 0);
       } else {
-        if (bias_dtype == tv::float32) {
-          launch_half_to_float(
-            static_cast<const __half *>(bias_in), static_cast<float *>(workspace), c_out, stream);
-        } else {
-          launch_float_to_half(
-            static_cast<const float *>(bias_in), static_cast<__half *>(workspace), c_out, stream);
-        }
+        launch_float_to_half(
+          static_cast<const float *>(bias_in), static_cast<__half *>(workspace), c_out, stream);
         if (PLUGIN_CUDA_CHECK(cudaGetLastError()) != cudaSuccess) {
           return -1;
         }
@@ -927,13 +919,10 @@ private:
   using ConvTuner = spconvlib::spconv::csrc::sparse::convops::spops::ConvTuner;
 
   /// Refuses what the contract accepts and spconv does not run.
-  std::int32_t library_refusal(DataType features_type, DataType bias_type) const
+  std::int32_t library_refusal(DataType features_type) const
   {
     if (const auto why = subm::spconv_refusal(features_type, attrs_.scales)) {
       return fail(*why);
-    }
-    if (bias_type == DataType::kBF16) {
-      return fail("bias is bfloat16; the spconv library takes float32 or float16");
     }
     return 0;
   }

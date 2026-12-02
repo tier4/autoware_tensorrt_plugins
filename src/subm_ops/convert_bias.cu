@@ -26,15 +26,6 @@ __global__ void float_to_half_kernel(
   }
 }
 
-__global__ void half_to_float_kernel(
-  const __half * __restrict__ input, float * __restrict__ output, std::int64_t num_elements)
-{
-  std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx < num_elements) {
-    output[idx] = __half2float(input[idx]);
-  }
-}
-
 int grid_for(std::int64_t num_elements)
 {
   return static_cast<int>((num_elements + kBlockSize - 1) / kBlockSize);
@@ -45,12 +36,5 @@ void launch_float_to_half(
   const float * input, __half * output, std::int64_t num_elements, cudaStream_t stream)
 {
   float_to_half_kernel<<<grid_for(num_elements), kBlockSize, 0, stream>>>(
-    input, output, num_elements);
-}
-
-void launch_half_to_float(
-  const __half * input, float * output, std::int64_t num_elements, cudaStream_t stream)
-{
-  half_to_float_kernel<<<grid_for(num_elements), kBlockSize, 0, stream>>>(
     input, output, num_elements);
 }

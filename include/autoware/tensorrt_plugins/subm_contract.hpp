@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // The SubMConv node contract, shared with t4sparse (tier4/t4sparse, src/trt/subm_contract.hpp at
-// 19f1167). The table, the checks and their messages are t4sparse's, so one exported graph
+// f0d2a0f). The table, the checks and their messages are t4sparse's, so one exported graph
 // builds against either library; keep the two copies in step.
 //
 // What a SubMConv node carries. The scale attributes select the mode, the
@@ -33,7 +33,7 @@
 //   3 point_mask      int32 [N, 1]
 //   4 mask_argsort    int32 [N]
 //   5 tile_mask       int32 [P / kMaskRows]
-//   6 bias            f32 | f16 | bf16 [C_out]
+//   6 bias            f32 [C_out]
 //   output            T             f16               T
 //
 // Which T has a kernel is the library's answer, not this table's: spconv_refusal() below says

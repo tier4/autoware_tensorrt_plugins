@@ -19,13 +19,10 @@
 
 #include <cstdint>
 
-// SubMConv takes its bias in float32 or float16, whatever the features are; spconv's kernels
-// add a bias of one fixed type per kernel family. These convert the C_out values.
+// SubMConv takes its bias in float32, whatever the features are; spconv's float16 kernels add
+// a float16 bias. This converts the C_out values.
 
 void launch_float_to_half(
   const float * input, __half * output, std::int64_t num_elements, cudaStream_t stream);
-
-void launch_half_to_float(
-  const __half * input, float * output, std::int64_t num_elements, cudaStream_t stream);
 
 #endif  // AUTOWARE__SUBM_OPS__CONVERT_BIAS_HPP_

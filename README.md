@@ -74,7 +74,7 @@ The node contract (inputs, scale attributes, modes, epilogue) is `include/autowa
 | Node           | Inputs                                                                                    | Attributes                                                                     | Outputs                                                                                               |
 | -------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
 | `SubMRulebook` | `coords` int32 `[N, 4]`                                                                   | `kernel_size` ints `[3]`, `spatial_shape` ints `[3]`                           | `pairs` `[k0, k1, k2, P]`, `point_mask` `[N, 1]`, `mask_argsort` `[N]`, `tile_mask` `[P / 32]`, int32 |
-| `SubMConv`     | `features`, `weights`, the four rulebook tensors, `bias` `[C_out]` (float32 or float16) | `activation` (`none`, `relu`, `leaky_relu`), `act_alpha`, the scale attributes | features `[N, C_out]`                                                                                 |
+| `SubMConv`     | `features`, `weights`, the four rulebook tensors, `bias` `[C_out]` (float32) | `activation` (`none`, `relu`, `leaky_relu`), `act_alpha`, the scale attributes | features `[N, C_out]`                                                                                 |
 
 `P` is `N` rounded up to 256. The rulebook tensors have the contract's shapes and hold spconv's implicit-GEMM rulebook; `tile_mask` is zero. A rulebook is read only by the `SubMConv` nodes of the library that wrote it.
 

@@ -249,7 +249,7 @@ bool accepts(std::int32_t position, DataType type, DataType features_type, Mode 
     case Slot::kPointMask:
     case Slot::kMaskArgsort:
     case Slot::kTileMask: return type == DataType::kINT32;
-    case Slot::kBias: return is_float(type);
+    case Slot::kBias: return type == DataType::kFLOAT;
   }
   return false;
 }
@@ -277,7 +277,7 @@ Refusal type_refusal(const DataType* input_types, std::int32_t n_inputs, const S
   for (std::int32_t position = at(Slot::kPairs); position < kInputs; ++position) {
     if (!accepts(position, input_types[position], features_type, mode)) {
       const char* expected =
-          position == at(Slot::kBias) ? "float32, float16 or bfloat16" : "int32";
+          position == at(Slot::kBias) ? "float32" : "int32";
       return format("%s is %s; want %s", kSlotNames[position], type_name(input_types[position]),
                     expected);
     }
