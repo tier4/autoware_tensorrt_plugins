@@ -24,14 +24,16 @@ namespace autoware::sparse_deformable_aggregation_ops
 
 constexpr std::int32_t kMaxLevels = 4;
 
-// Sampled sparse encoder stages: the features of every stage with a zero first row, and the dense
-// grid that holds the feature row of every cell (0 for an empty cell).
+// Sampled sparse encoder levels: the features of every level with a zero first row, and the dense
+// grid that holds the feature row of every cell (0 for an empty cell). The grid of a level is laid
+// out as [Z, Y, X], so cell (x, y, z) is at (z * Y + y) * X + x. All grids share one metric origin.
 struct SparseLevels
 {
   const void * features[kMaxLevels];
   const std::int32_t * grids[kMaxLevels];
-  std::int32_t dims[kMaxLevels][3];
+  std::int32_t grid_dims[kMaxLevels][3];
   float voxel_sizes[kMaxLevels];
+  float grid_origin[3];
   std::int32_t num_levels;
 };
 
@@ -41,9 +43,8 @@ struct SparseLevels
 template <typename T>
 cudaError_t sparse_deformable_aggregation_launch(
   const float * key_points, const float * weights, const SparseLevels & levels,
-  const float grid_origin[3], std::int32_t num_anchors, std::int32_t num_points,
-  std::int32_t num_groups, std::int32_t channels, float min_occupancy, T * output,
-  cudaStream_t stream);
+  std::int32_t num_anchors, std::int32_t num_points, std::int32_t num_groups,
+  std::int32_t num_channels, float min_occupancy, T * output, cudaStream_t stream);
 
 }  // namespace autoware::sparse_deformable_aggregation_ops
 

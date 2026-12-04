@@ -22,8 +22,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
+#include <memory>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -75,11 +77,93 @@ const std::set<std::string> kCORE_PLUGINS{
 const std::set<std::string> kSPCONV_PLUGINS{
   "GetIndicePairs", "GetIndicePairsImplicitGemm", "ImplicitGemm", "IndiceConv"};
 
+class SilentLogger : public nvinfer1::ILogger
+{
+public:
+  void log([[maybe_unused]] Severity severity, [[maybe_unused]] const char * msg) noexcept override
+  {
+  }
+};
+
+// The creator of a plugin of the core library. A TensorRT runtime is created first, so that the
+// plugin can report rejected parameters through the global TensorRT logger.
+nvinfer1::IPluginCreatorV3One * core_creator(const std::string & plugin_name)
+{
+  static SilentLogger logger;
+  static std::unique_ptr<nvinfer1::IRuntime> runtime{nvinfer1::createInferRuntime(logger)};
+  void * handle = dlopen(CORE_PLUGIN_LIBRARY, RTLD_NOW | RTLD_LOCAL);
+  if (handle == nullptr) {
+    ADD_FAILURE() << "dlopen(" << CORE_PLUGIN_LIBRARY << "): " << dlerror();
+    return nullptr;
+  }
+  std::int32_t num_creators = 0;
+  auto * const * creators =
+    reinterpret_cast<GetCreatorsFn>(dlsym(handle, "getCreators"))(num_creators);
+  for (std::int32_t i = 0; i < num_creators; ++i) {
+    auto * creator = static_cast<nvinfer1::IPluginCreatorV3One *>(creators[i]);
+    if (plugin_name == creator->getPluginName()) {
+      return creator;
+    }
+  }
+  ADD_FAILURE() << "no creator for " << plugin_name;
+  return nullptr;
+}
+
+struct SparseDeformableAggregationFields
+{
+  std::vector<std::int32_t> grid_dims{16, 16, 4, 8, 8, 2};
+  std::vector<float> voxel_sizes{0.4F, 0.8F};
+  std::vector<float> grid_origin{-3.2F, -3.2F, -1.0F};
+  std::vector<float> min_occupancy{0.05F};
+
+  std::unique_ptr<nvinfer1::IPluginV3> create(nvinfer1::IPluginCreatorV3One & creator) const
+  {
+    const std::vector<nvinfer1::PluginField> fields{
+      {"grid_dims", grid_dims.data(), nvinfer1::PluginFieldType::kINT32,
+       static_cast<std::int32_t>(grid_dims.size())},
+      {"voxel_sizes", voxel_sizes.data(), nvinfer1::PluginFieldType::kFLOAT32,
+       static_cast<std::int32_t>(voxel_sizes.size())},
+      {"grid_origin", grid_origin.data(), nvinfer1::PluginFieldType::kFLOAT32,
+       static_cast<std::int32_t>(grid_origin.size())},
+      {"min_occupancy", min_occupancy.data(), nvinfer1::PluginFieldType::kFLOAT32,
+       static_cast<std::int32_t>(min_occupancy.size())}};
+    const nvinfer1::PluginFieldCollection collection{
+      static_cast<std::int32_t>(fields.size()), fields.data()};
+    return std::unique_ptr<nvinfer1::IPluginV3>(
+      creator.createPlugin("aggregation", &collection, nvinfer1::TensorRTPhase::kBUILD));
+  }
+};
+
 }  // namespace
 
 TEST(PluginLibrariesTest, CoreLibraryProvidesTheCudaOnlyPlugins)
 {
   EXPECT_EQ(plugin_names_of(CORE_PLUGIN_LIBRARY), kCORE_PLUGINS);
+}
+
+TEST(PluginLibrariesTest, SparseDeformableAggregationRejectsInvalidParameters)
+{
+  auto * creator = core_creator("SparseDeformableAggregation");
+  ASSERT_NE(creator, nullptr);
+
+  EXPECT_NE(SparseDeformableAggregationFields{}.create(*creator), nullptr);
+  EXPECT_EQ(
+    creator->createPlugin("aggregation", nullptr, nvinfer1::TensorRTPhase::kBUILD), nullptr);
+
+  std::vector<SparseDeformableAggregationFields> invalid(9);
+  invalid[0].voxel_sizes = {};
+  invalid[1].voxel_sizes = {0.1F, 0.2F, 0.4F, 0.8F, 1.6F};
+  invalid[1].grid_dims.resize(15, 4);
+  invalid[2].grid_dims = {16, 16, 4};
+  invalid[3].grid_origin = {0.0F, 0.0F};
+  invalid[4].min_occupancy = {};
+  invalid[5].min_occupancy = {0.0F};
+  invalid[6].min_occupancy = {0.05F, 0.05F};
+  invalid[7].voxel_sizes = {0.4F, 0.0F};
+  invalid[8].grid_dims = {16, 16, 4, 8, 0, 2};
+  for (std::size_t index = 0; index < invalid.size(); ++index) {
+    EXPECT_EQ(invalid[index].create(*creator), nullptr) << "invalid fields " << index;
+  }
 }
 
 #ifdef SPCONV_PLUGIN_LIBRARY

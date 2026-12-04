@@ -21,7 +21,7 @@
 
 #include <vector>
 
-namespace nvinfer1::plugin
+namespace autoware::tensorrt_plugins
 {
 
 class SparseDeformableAggregationPluginCreator : public nvinfer1::IPluginCreatorV3One
@@ -48,14 +48,15 @@ public:
 
   nvinfer1::PluginFieldCollection const * getFieldNames() noexcept override;
 
-  IPluginV3 * createPlugin(
-    char const * name, PluginFieldCollection const * fc, TensorRTPhase phase) noexcept override;
+  nvinfer1::IPluginV3 * createPlugin(
+    char const * name, nvinfer1::PluginFieldCollection const * fc,
+    nvinfer1::TensorRTPhase phase) noexcept override;
 
 private:
   nvinfer1::PluginFieldCollection fc_;
   std::vector<nvinfer1::PluginField> plugin_attributes_;
 };
 
-}  // namespace nvinfer1::plugin
+}  // namespace autoware::tensorrt_plugins
 
 #endif  // AUTOWARE__TENSORRT_PLUGINS__SPARSE_DEFORMABLE_AGGREGATION_PLUGIN_CREATOR_HPP_

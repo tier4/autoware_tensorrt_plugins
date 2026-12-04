@@ -20,21 +20,49 @@
 
 #include <NvInferRuntimePlugin.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <exception>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
-namespace nvinfer1::plugin
+namespace autoware::tensorrt_plugins
 {
+
+namespace
+{
+
+void require(const bool condition, const std::string & message)
+{
+  if (!condition) {
+    throw std::invalid_argument("SparseDeformableAggregation: " + message);
+  }
+}
+
+template <typename T>
+std::vector<T> read_field(
+  const nvinfer1::PluginField & field, const nvinfer1::PluginFieldType expected_type)
+{
+  const std::string name = field.name;
+  require(field.type == expected_type, name + " has the wrong type");
+  require(field.data != nullptr, name + " has no data");
+  require(field.length >= 0, name + " has a negative length");
+  const auto * data = static_cast<const T *>(field.data);
+  return std::vector<T>(data, data + field.length);
+}
+
+}  // namespace
 
 REGISTER_TENSORRT_PLUGIN(SparseDeformableAggregationPluginCreator);
 
 SparseDeformableAggregationPluginCreator::SparseDeformableAggregationPluginCreator()
 {
   plugin_attributes_.clear();
-  plugin_attributes_.emplace_back("grid_dims", nullptr, PluginFieldType::kINT32, 0);
-  plugin_attributes_.emplace_back("voxel_sizes", nullptr, PluginFieldType::kFLOAT32, 0);
-  plugin_attributes_.emplace_back("grid_origin", nullptr, PluginFieldType::kFLOAT32, 3);
-  plugin_attributes_.emplace_back("min_occupancy", nullptr, PluginFieldType::kFLOAT32, 1);
+  plugin_attributes_.emplace_back("grid_dims", nullptr, nvinfer1::PluginFieldType::kINT32, 0);
+  plugin_attributes_.emplace_back("voxel_sizes", nullptr, nvinfer1::PluginFieldType::kFLOAT32, 0);
+  plugin_attributes_.emplace_back("grid_origin", nullptr, nvinfer1::PluginFieldType::kFLOAT32, 3);
+  plugin_attributes_.emplace_back("min_occupancy", nullptr, nvinfer1::PluginFieldType::kFLOAT32, 1);
   fc_.nbFields = plugin_attributes_.size();
   fc_.fields = plugin_attributes_.data();
 }
@@ -45,45 +73,54 @@ SparseDeformableAggregationPluginCreator::getFieldNames() noexcept
   return &fc_;
 }
 
-IPluginV3 * SparseDeformableAggregationPluginCreator::createPlugin(
-  char const * name, PluginFieldCollection const * fc,
-  [[maybe_unused]] TensorRTPhase phase) noexcept
+nvinfer1::IPluginV3 * SparseDeformableAggregationPluginCreator::createPlugin(
+  char const * name, nvinfer1::PluginFieldCollection const * fc,
+  [[maybe_unused]] nvinfer1::TensorRTPhase phase) noexcept
 {
   try {
-    PLUGIN_VALIDATE(fc != nullptr);
+    require(fc != nullptr, "no plugin fields");
     SparseDeformableAggregationParameters params{};
+    std::vector<float> min_occupancy;
     for (std::int32_t i = 0; i < fc->nbFields; ++i) {
       const auto & field = fc->fields[i];
       const std::string field_name = field.name;
       if (field_name == "grid_dims") {
-        PLUGIN_VALIDATE(field.type == PluginFieldType::kINT32);
-        const auto * data = static_cast<const std::int32_t *>(field.data);
-        params.grid_dims.assign(data, data + field.length);
+        params.grid_dims = read_field<std::int32_t>(field, nvinfer1::PluginFieldType::kINT32);
       } else if (field_name == "voxel_sizes") {
-        PLUGIN_VALIDATE(field.type == PluginFieldType::kFLOAT32);
-        const auto * data = static_cast<const float *>(field.data);
-        params.voxel_sizes.assign(data, data + field.length);
+        params.voxel_sizes = read_field<float>(field, nvinfer1::PluginFieldType::kFLOAT32);
       } else if (field_name == "grid_origin") {
-        PLUGIN_VALIDATE(field.type == PluginFieldType::kFLOAT32);
-        const auto * data = static_cast<const float *>(field.data);
-        params.grid_origin.assign(data, data + field.length);
+        params.grid_origin = read_field<float>(field, nvinfer1::PluginFieldType::kFLOAT32);
       } else if (field_name == "min_occupancy") {
-        PLUGIN_VALIDATE(field.type == PluginFieldType::kFLOAT32);
-        params.min_occupancy = static_cast<const float *>(field.data)[0];
+        min_occupancy = read_field<float>(field, nvinfer1::PluginFieldType::kFLOAT32);
       }
     }
-    PLUGIN_VALIDATE(!params.voxel_sizes.empty());
-    PLUGIN_VALIDATE(
-      params.voxel_sizes.size() <=
-      static_cast<std::size_t>(autoware::sparse_deformable_aggregation_ops::kMaxLevels));
-    PLUGIN_VALIDATE(params.grid_dims.size() == 3 * params.voxel_sizes.size());
-    PLUGIN_VALIDATE(params.grid_origin.size() == 3);
-    PLUGIN_VALIDATE(params.min_occupancy > 0.0F);
+    const auto num_levels = params.voxel_sizes.size();
+    require(num_levels > 0, "voxel_sizes needs at least one level");
+    require(
+      num_levels <=
+        static_cast<std::size_t>(autoware::sparse_deformable_aggregation_ops::kMaxLevels),
+      "at most " + std::to_string(autoware::sparse_deformable_aggregation_ops::kMaxLevels) +
+        " levels are supported");
+    require(params.grid_dims.size() == 3 * num_levels, "grid_dims needs (x, y, z) per level");
+    require(params.grid_origin.size() == 3, "grid_origin needs (x, y, z)");
+    require(min_occupancy.size() == 1, "min_occupancy needs one value");
+    params.min_occupancy = min_occupancy[0];
+    require(params.min_occupancy > 0.0F, "min_occupancy must be positive");
+    require(
+      std::all_of(
+        params.voxel_sizes.begin(), params.voxel_sizes.end(),
+        [](const float size) { return size > 0.0F; }),
+      "voxel_sizes must be positive");
+    require(
+      std::all_of(
+        params.grid_dims.begin(), params.grid_dims.end(),
+        [](const std::int32_t size) { return size > 0; }),
+      "grid_dims must be positive");
     return new SparseDeformableAggregationPlugin(std::string(name), params);
-  } catch (std::exception & e) {
+  } catch (std::exception const & e) {
     caughtError(e);
   }
   return nullptr;
 }
 
-}  // namespace nvinfer1::plugin
+}  // namespace autoware::tensorrt_plugins
