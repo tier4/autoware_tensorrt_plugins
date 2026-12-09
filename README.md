@@ -8,10 +8,10 @@ The `autoware_tensorrt_plugins` package extends the operations available in Tens
 
 The plugins are built into two shared libraries, split by external dependency, and installed to `share/autoware_tensorrt_plugins/plugins/`:
 
-| Library                                  | Plugins                                                                                                                                 | Dependencies           |
-| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
-| `libautoware_tensorrt_plugins.so`        | `Argsort`, `QuickCumsumCuda`, `SegmentCSR`, `CustomUnique`, `MultiScaleDeformableAttentionPlugin`, `RotatePlugin`, `SelectAndPadPlugin` | CUDA runtime, TensorRT |
-| `libautoware_tensorrt_plugins_spconv.so` | `GetIndicePairs`, `GetIndicePairsImplicitGemm`, `ImplicitGemm`, `IndiceConv`                                                            | + `spconv`, `cumm`     |
+| Library                                  | Plugins                                                                                                                                                                | Dependencies           |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| `libautoware_tensorrt_plugins.so`        | `Argsort`, `QuickCumsumCuda`, `SegmentCSR`, `CustomUnique`, `MultiScaleDeformableAttentionPlugin`, `RotatePlugin`, `SelectAndPadPlugin`, `SparseDeformableAggregation` | CUDA runtime, TensorRT |
+| `libautoware_tensorrt_plugins_spconv.so` | `GetIndicePairs`, `GetIndicePairsImplicitGemm`, `ImplicitGemm`, `IndiceConv`                                                                                           | + `spconv`, `cumm`     |
 
 A process has to load all libraries its model needs.
 
@@ -154,6 +154,30 @@ The `SelectAndPadPlugin` enables conditional selection and padding of tensor ele
 **Parameters:**
 
 - `P`: Fixed output size for padding
+
+### Sparse Deformable Aggregation
+
+The `SparseDeformableAggregation` plugin aggregates sparse voxel features at the key points of query anchors, as the deformable aggregation of a Sparse4D head over the feature levels of a sparse encoder. Every one of the `N` anchors has `P` key points, and every key point interpolates the 8 voxels around it with trilinear weights on each of the `L` levels, empty voxels read zeros. The `C` feature channels are split into `G` groups of `C / G` channels, and every group has its own sampling weights. The samples are summed with their weights per group and divided by the weight that landed on occupied voxels. One CUDA block handles one anchor, so the samples never leave on-chip memory.
+
+**Inputs:**
+
+1. `key_points`: Metric key points (B, N, P, 3)
+2. `weights`: Sampling weights after softmax (B, N, L \* P, G), level major
+3. `features`: L tensors, the features of every level (V + 1, C), V being the number of occupied voxels of the level. Rows 1 to V hold the voxel features, row 0 is never read
+4. `grids`: L int32 tensors, the dense cell grid of every level holding the feature row of every cell and 0 for an empty cell. Rows outside 1 to V also read as empty. The grid of a level with `X * Y * Z` cells is laid out as `[Z, Y, X]`, so cell `(x, y, z)` is at flat index `(z * Y + y) * X + x`
+
+The batch `B` must be 1, since the features and grids have no batch dimension. The dense grids cost memory and time: a level of 1024 x 1024 x 32 cells is 134 MB of int32 that the producing graph clears and fills every frame.
+
+**Output:**
+
+- Aggregated features (B, N, C)
+
+**Parameters:**
+
+- `grid_dims`: Cells of the dense grid of every level, (X, Y, Z) per level
+- `voxel_sizes`: Metric voxel size of every level
+- `grid_origin`: Metric origin of the grids
+- `min_occupancy`: Smallest occupied weight the sum is divided by
 
 ## Licenses
 
