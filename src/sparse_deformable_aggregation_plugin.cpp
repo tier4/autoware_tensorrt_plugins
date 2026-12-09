@@ -22,10 +22,12 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace autoware::tensorrt_plugins
@@ -53,12 +55,7 @@ using nvinfer1::TensorFormat;
 namespace
 {
 
-void require(const bool condition, const std::string & message)
-{
-  if (!condition) {
-    throw std::invalid_argument("SparseDeformableAggregation: " + message);
-  }
-}
+using sparse_deformable_aggregation::require;
 
 // A dimension that is not known yet (-1 at build time) matches anything
 bool matches(const std::int64_t actual, const std::int64_t expected)
@@ -66,7 +63,46 @@ bool matches(const std::int64_t actual, const std::int64_t expected)
   return actual < 0 || expected < 0 || actual == expected;
 }
 
+Dims dims_of(DynamicPluginTensorDesc const & desc)
+{
+  return desc.desc.dims;
+}
+
+Dims dims_of(PluginTensorDesc const & desc)
+{
+  return desc.dims;
+}
+
+template <typename Desc>
+std::vector<Dims> collect_dims(Desc const * descs, const std::int32_t count)
+{
+  std::vector<Dims> dims;
+  dims.reserve(count);
+  for (std::int32_t i = 0; i < count; ++i) {
+    dims.push_back(dims_of(descs[i]));
+  }
+  return dims;
+}
+
+std::size_t max_shared_bytes_per_block()
+{
+  std::int32_t device = 0;
+  std::int32_t max_bytes = 0;
+  require(
+    cudaGetDevice(&device) == cudaSuccess &&
+      cudaDeviceGetAttribute(&max_bytes, cudaDevAttrMaxSharedMemoryPerBlock, device) == cudaSuccess,
+    "cannot query the shared memory per block of the device");
+  return static_cast<std::size_t>(max_bytes);
+}
+
 }  // namespace
+
+void sparse_deformable_aggregation::require(const bool condition, const std::string & message)
+{
+  if (!condition) {
+    throw std::invalid_argument("SparseDeformableAggregation: " + message);
+  }
+}
 
 SparseDeformableAggregationPlugin::SparseDeformableAggregationPlugin(
   const std::string & name, const SparseDeformableAggregationParameters & params)
@@ -98,6 +134,9 @@ void SparseDeformableAggregationPlugin::validateShapes(
   const auto & weights_dims = inputs[INOUT_WEIGHTS_INDEX];
   require(key_points_dims.nbDims == 4, "key_points must be (B, N, P, 3)");
   require(matches(key_points_dims.d[3], 3), "key_points must end with 3 coordinates");
+  require(
+    matches(key_points_dims.d[0], 1),
+    "B must be 1, the features and grids have no batch dimension");
   require(weights_dims.nbDims == 4, "weights must be (B, N, L * P, G)");
   require(
     matches(weights_dims.d[0], key_points_dims.d[0]) &&
@@ -139,12 +178,22 @@ void SparseDeformableAggregationPlugin::validateShapes(
       "C must be a positive multiple of G");
   }
 
+  const std::int64_t num_points = key_points_dims.d[2];
+  if (num_points >= 0 && num_groups >= 0) {
+    const std::size_t shared_bytes = ops::sparse_deformable_aggregation_shared_bytes(
+      num_levels, static_cast<std::int32_t>(num_points), static_cast<std::int32_t>(num_groups));
+    const std::size_t max_shared_bytes = max_shared_bytes_per_block();
+    require(
+      shared_bytes <= max_shared_bytes,
+      "L * P samples with G groups need " + std::to_string(shared_bytes) +
+        " bytes of shared memory per block, the device has " + std::to_string(max_shared_bytes));
+  }
+
   require(outputs[0].nbDims == 3, "output must be (B, N, C)");
 }
 
 void SparseDeformableAggregationPlugin::initFieldsToSerialize()
 {
-  data_to_serialize_.clear();
   data_to_serialize_.emplace_back(
     "grid_dims", params_.grid_dims.data(), PluginFieldType::kINT32, params_.grid_dims.size());
   data_to_serialize_.emplace_back(
@@ -155,24 +204,21 @@ void SparseDeformableAggregationPlugin::initFieldsToSerialize()
     params_.grid_origin.size());
   data_to_serialize_.emplace_back(
     "min_occupancy", &params_.min_occupancy, PluginFieldType::kFLOAT32, 1);
-  fc_to_serialize_.nbFields = data_to_serialize_.size();
+  fc_to_serialize_.nbFields = static_cast<std::int32_t>(data_to_serialize_.size());
   fc_to_serialize_.fields = data_to_serialize_.data();
 }
 
 IPluginCapability * SparseDeformableAggregationPlugin::getCapabilityInterface(
   PluginCapabilityType type) noexcept
 {
-  try {
-    if (type == PluginCapabilityType::kBUILD) {
-      return static_cast<IPluginV3OneBuild *>(this);
-    }
-    if (type == PluginCapabilityType::kRUNTIME) {
-      return static_cast<IPluginV3OneRuntime *>(this);
-    }
-    PLUGIN_ASSERT(type == PluginCapabilityType::kCORE);
+  if (type == PluginCapabilityType::kBUILD) {
+    return static_cast<IPluginV3OneBuild *>(this);
+  }
+  if (type == PluginCapabilityType::kRUNTIME) {
+    return static_cast<IPluginV3OneRuntime *>(this);
+  }
+  if (type == PluginCapabilityType::kCORE) {
     return static_cast<IPluginV3OneCore *>(this);
-  } catch (std::exception const & e) {
-    caughtError(e);
   }
   return nullptr;
 }
@@ -212,15 +258,7 @@ std::int32_t SparseDeformableAggregationPlugin::configurePlugin(
   std::int32_t num_outputs) noexcept
 {
   try {
-    std::vector<Dims> input_dims;
-    for (std::int32_t i = 0; i < num_inputs; ++i) {
-      input_dims.push_back(in[i].desc.dims);
-    }
-    std::vector<Dims> output_dims;
-    for (std::int32_t i = 0; i < num_outputs; ++i) {
-      output_dims.push_back(out[i].desc.dims);
-    }
-    validateShapes(input_dims, output_dims);
+    validateShapes(collect_dims(in, num_inputs), collect_dims(out, num_outputs));
     return 0;
   } catch (std::exception const & e) {
     caughtError(e);
@@ -262,16 +300,24 @@ std::int32_t SparseDeformableAggregationPlugin::getOutputShapes(
   DimsExprs * outputs, std::int32_t num_outputs,
   [[maybe_unused]] IExprBuilder & expr_builder) noexcept
 {
-  PLUGIN_ASSERT(num_inputs == firstGridIndex() + numLevels());
-  PLUGIN_ASSERT(num_outputs == 1);
-  PLUGIN_ASSERT(inputs[INOUT_KEY_POINTS_INDEX].nbDims == 4);
-  PLUGIN_ASSERT(inputs[INOUT_FIRST_FEATURES_INDEX].nbDims == 2);
+  // Runs before configurePlugin, so a wrong ONNX fails the build here instead of reading past the
+  // inputs
+  try {
+    require(num_inputs == firstGridIndex() + numLevels(), "expected 2 + 2 * num_levels inputs");
+    require(num_outputs == 1, "expected one output");
+    require(inputs[INOUT_KEY_POINTS_INDEX].nbDims == 4, "key_points must be (B, N, P, 3)");
+    require(
+      inputs[INOUT_FIRST_FEATURES_INDEX].nbDims == 2, "features of every level must be (V + 1, C)");
 
-  outputs[0].nbDims = 3;
-  outputs[0].d[0] = inputs[INOUT_KEY_POINTS_INDEX].d[0];
-  outputs[0].d[1] = inputs[INOUT_KEY_POINTS_INDEX].d[1];
-  outputs[0].d[2] = inputs[INOUT_FIRST_FEATURES_INDEX].d[1];
-  return 0;
+    outputs[0].nbDims = 3;
+    outputs[0].d[0] = inputs[INOUT_KEY_POINTS_INDEX].d[0];
+    outputs[0].d[1] = inputs[INOUT_KEY_POINTS_INDEX].d[1];
+    outputs[0].d[2] = inputs[INOUT_FIRST_FEATURES_INDEX].d[1];
+    return 0;
+  } catch (std::exception const & e) {
+    caughtError(e);
+  }
+  return -1;
 }
 
 std::int32_t SparseDeformableAggregationPlugin::enqueue(
@@ -287,23 +333,26 @@ std::int32_t SparseDeformableAggregationPlugin::enqueue(
   const auto num_channels =
     static_cast<std::int32_t>(input_desc[INOUT_FIRST_FEATURES_INDEX].dims.d[1]);
 
-  ops::SparseLevels levels{};
-  levels.num_levels = numLevels();
-  for (std::int32_t level = 0; level < levels.num_levels; ++level) {
-    levels.features[level] = inputs[INOUT_FIRST_FEATURES_INDEX + level];
-    levels.grids[level] = static_cast<const std::int32_t *>(inputs[firstGridIndex() + level]);
-    for (std::int32_t axis = 0; axis < 3; ++axis) {
-      levels.grid_dims[level][axis] = params_.grid_dims[level * 3 + axis];
-    }
-    levels.voxel_sizes[level] = params_.voxel_sizes[level];
-  }
-  for (std::int32_t axis = 0; axis < 3; ++axis) {
-    levels.grid_origin[axis] = params_.grid_origin[axis];
-  }
-
   const auto * key_points = static_cast<const float *>(inputs[INOUT_KEY_POINTS_INDEX]);
   const auto * weights = static_cast<const float *>(inputs[INOUT_WEIGHTS_INDEX]);
   const auto launch = [&](auto * output) {
+    using T = std::remove_pointer_t<decltype(output)>;
+    ops::SparseLevels<T> levels{};
+    levels.num_levels = numLevels();
+    for (std::int32_t level = 0; level < levels.num_levels; ++level) {
+      const std::int32_t features_index = INOUT_FIRST_FEATURES_INDEX + level;
+      levels.features[level] = static_cast<const T *>(inputs[features_index]);
+      levels.num_voxels[level] =
+        static_cast<std::int32_t>(input_desc[features_index].dims.d[0] - 1);
+      levels.grids[level] = static_cast<const std::int32_t *>(inputs[firstGridIndex() + level]);
+      for (std::int32_t axis = 0; axis < 3; ++axis) {
+        levels.grid_dims[level][axis] = params_.grid_dims[level * 3 + axis];
+      }
+      levels.voxel_sizes[level] = params_.voxel_sizes[level];
+    }
+    for (std::int32_t axis = 0; axis < 3; ++axis) {
+      levels.grid_origin[axis] = params_.grid_origin[axis];
+    }
     return ops::sparse_deformable_aggregation_launch(
       key_points, weights, levels, num_anchors, num_points, num_groups, num_channels,
       params_.min_occupancy, output, stream);
@@ -319,15 +368,7 @@ std::int32_t SparseDeformableAggregationPlugin::onShapeChange(
   std::int32_t num_outputs) noexcept
 {
   try {
-    std::vector<Dims> input_dims;
-    for (std::int32_t i = 0; i < num_inputs; ++i) {
-      input_dims.push_back(in[i].dims);
-    }
-    std::vector<Dims> output_dims;
-    for (std::int32_t i = 0; i < num_outputs; ++i) {
-      output_dims.push_back(out[i].dims);
-    }
-    validateShapes(input_dims, output_dims);
+    validateShapes(collect_dims(in, num_inputs), collect_dims(out, num_outputs));
     return 0;
   } catch (std::exception const & e) {
     caughtError(e);

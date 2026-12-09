@@ -17,6 +17,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace autoware::sparse_deformable_aggregation_ops
@@ -24,12 +25,15 @@ namespace autoware::sparse_deformable_aggregation_ops
 
 constexpr std::int32_t kMaxLevels = 4;
 
-// Sampled sparse encoder levels: the features of every level with a zero first row, and the dense
-// grid that holds the feature row of every cell (0 for an empty cell). The grid of a level is laid
+// Sampled sparse encoder levels: the (V + 1, C) features of every level, and the dense grid that
+// holds the feature row of every cell. Rows 1 to V hold the voxel features, any other row (0 for an
+// empty cell) reads as empty, so row 0 of the features is never read. The grid of a level is laid
 // out as [Z, Y, X], so cell (x, y, z) is at (z * Y + y) * X + x. All grids share one metric origin.
+template <typename T>
 struct SparseLevels
 {
-  const void * features[kMaxLevels];
+  const T * features[kMaxLevels];
+  std::int32_t num_voxels[kMaxLevels];
   const std::int32_t * grids[kMaxLevels];
   std::int32_t grid_dims[kMaxLevels][3];
   float voxel_sizes[kMaxLevels];
@@ -37,12 +41,17 @@ struct SparseLevels
   std::int32_t num_levels;
 };
 
-// Aggregate the features of every anchor: every keypoint interpolates the 8 voxels around it on
+// Dynamic shared memory of one block: the feature row and the interpolation weight of the 8
+// corners of every sample, and the sampling weights of every sample and group.
+std::size_t sparse_deformable_aggregation_shared_bytes(
+  std::int32_t num_levels, std::int32_t num_points, std::int32_t num_groups);
+
+// Aggregate the features of every anchor: every key point interpolates the 8 voxels around it on
 // every level, the samples are summed with their weights and divided by the weight that landed
 // on occupied voxels (at least min_occupancy).
 template <typename T>
 cudaError_t sparse_deformable_aggregation_launch(
-  const float * key_points, const float * weights, const SparseLevels & levels,
+  const float * key_points, const float * weights, const SparseLevels<T> & levels,
   std::int32_t num_anchors, std::int32_t num_points, std::int32_t num_groups,
   std::int32_t num_channels, float min_occupancy, T * output, cudaStream_t stream);
 

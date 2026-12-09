@@ -31,6 +31,12 @@ constexpr char const * const kSPARSE_DEFORMABLE_AGGREGATION_PLUGIN_NAMESPACE{""}
 namespace autoware::tensorrt_plugins
 {
 
+namespace sparse_deformable_aggregation
+{
+// Throws std::invalid_argument, prefixed with the plugin name, unless the condition holds
+void require(bool condition, std::string const & message);
+}  // namespace sparse_deformable_aggregation
+
 // Geometry of the sampled levels: dense grid cells (x, y, z) and voxel size of every level, the
 // metric origin of the grids and the smallest occupied weight the aggregation divides by.
 struct SparseDeformableAggregationParameters
@@ -41,8 +47,9 @@ struct SparseDeformableAggregationParameters
   float min_occupancy;
 };
 
-// Inputs: keypoints (B, N, P, 3), softmaxed weights (B, N, L * P, G), the features of the L levels
-// (V + 1, C) with a zero first row, then their dense [Z, Y, X] grids of feature rows.
+// Inputs: key points (B, N, P, 3), weights after softmax (B, N, L * P, G), the features of the L
+// levels (V + 1, C) whose row 0 is never read, then their dense [Z, Y, X] grids of feature rows.
+// B must be 1, the features and grids have no batch dimension.
 // Output: aggregated features (B, N, C).
 class SparseDeformableAggregationPlugin : public nvinfer1::IPluginV3,
                                           public nvinfer1::IPluginV3OneCore,
@@ -52,6 +59,10 @@ class SparseDeformableAggregationPlugin : public nvinfer1::IPluginV3,
 public:
   SparseDeformableAggregationPlugin(
     const std::string & name, const SparseDeformableAggregationParameters & params);
+
+  // fc_to_serialize_ points into params_, so a copy would serialize the fields of its source
+  SparseDeformableAggregationPlugin(const SparseDeformableAggregationPlugin &) = delete;
+  SparseDeformableAggregationPlugin & operator=(const SparseDeformableAggregationPlugin &) = delete;
 
   ~SparseDeformableAggregationPlugin() override = default;
 
@@ -114,8 +125,9 @@ private:
 
   std::int32_t firstGridIndex() const;
 
-  // Throws std::invalid_argument when the tensors break a shape relation the kernel relies on.
-  // Dimensions that are not known yet (-1) are skipped.
+  // Throws std::invalid_argument when the tensors break a shape relation the kernel relies on, or
+  // when a block needs more shared memory than the device has. Dimensions that are not known yet
+  // (-1) are skipped.
   void validateShapes(
     std::vector<nvinfer1::Dims> const & inputs, std::vector<nvinfer1::Dims> const & outputs) const;
 

@@ -23,7 +23,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -33,12 +32,7 @@ namespace autoware::tensorrt_plugins
 namespace
 {
 
-void require(const bool condition, const std::string & message)
-{
-  if (!condition) {
-    throw std::invalid_argument("SparseDeformableAggregation: " + message);
-  }
-}
+using sparse_deformable_aggregation::require;
 
 template <typename T>
 std::vector<T> read_field(
@@ -58,12 +52,11 @@ REGISTER_TENSORRT_PLUGIN(SparseDeformableAggregationPluginCreator);
 
 SparseDeformableAggregationPluginCreator::SparseDeformableAggregationPluginCreator()
 {
-  plugin_attributes_.clear();
   plugin_attributes_.emplace_back("grid_dims", nullptr, nvinfer1::PluginFieldType::kINT32, 0);
   plugin_attributes_.emplace_back("voxel_sizes", nullptr, nvinfer1::PluginFieldType::kFLOAT32, 0);
   plugin_attributes_.emplace_back("grid_origin", nullptr, nvinfer1::PluginFieldType::kFLOAT32, 3);
   plugin_attributes_.emplace_back("min_occupancy", nullptr, nvinfer1::PluginFieldType::kFLOAT32, 1);
-  fc_.nbFields = plugin_attributes_.size();
+  fc_.nbFields = static_cast<std::int32_t>(plugin_attributes_.size());
   fc_.fields = plugin_attributes_.data();
 }
 

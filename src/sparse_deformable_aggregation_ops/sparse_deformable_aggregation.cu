@@ -16,6 +16,7 @@
 
 #include <cuda_fp16.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace autoware::sparse_deformable_aggregation_ops
@@ -55,7 +56,7 @@ __device__ inline half from_float<half>(float value)
 // the 8 corners of every sample, then every thread accumulates one channel over all samples.
 template <typename T>
 __global__ void sparse_deformable_aggregation_kernel(
-  const float * key_points, const float * weights, SparseLevels levels, std::int32_t num_points,
+  const float * key_points, const float * weights, SparseLevels<T> levels, std::int32_t num_points,
   std::int32_t num_groups, std::int32_t num_channels, float min_occupancy, T * output)
 {
   extern __shared__ unsigned char shared[];
@@ -75,23 +76,29 @@ __global__ void sparse_deformable_aggregation_kernel(
     const std::int32_t shift[3] = {(corner >> 2) & 1, (corner >> 1) & 1, corner & 1};
     float corner_weight = 1.0f;
     bool inside = true;
-    std::int32_t cell[3];
+    std::int32_t cell[3] = {0, 0, 0};
     for (std::int32_t axis = 0; axis < 3; ++axis) {
       const float continuous = (key_point[axis] - levels.grid_origin[axis]) / voxel_size - 0.5f;
       const float base = floorf(continuous);
       const float fraction = continuous - base;
       corner_weight *= shift[axis] ? fraction : 1.0f - fraction;
-      cell[axis] = static_cast<std::int32_t>(base) + shift[axis];
-      inside = inside && cell[axis] >= 0 && cell[axis] < levels.grid_dims[level][axis];
+      // The range check runs in float, so a far or non-finite key point is empty before any cast
+      const float corner_cell = base + static_cast<float>(shift[axis]);
+      inside = inside && corner_cell >= 0.0f &&
+               corner_cell < static_cast<float>(levels.grid_dims[level][axis]);
+      cell[axis] = inside ? static_cast<std::int32_t>(corner_cell) : 0;
     }
     corner_weights[i] = corner_weight;
-    const std::int32_t size_x = levels.grid_dims[level][0];
-    const std::int32_t size_y = levels.grid_dims[level][1];
-    feature_rows[i] =
-      inside
-        ? levels.grids[level]
-                      [(static_cast<std::int64_t>(cell[2]) * size_y + cell[1]) * size_x + cell[0]]
-        : 0;
+    std::int32_t row = 0;
+    if (inside) {
+      const std::int32_t size_x = levels.grid_dims[level][0];
+      const std::int32_t size_y = levels.grid_dims[level][1];
+      const std::int64_t cell_index =
+        (static_cast<std::int64_t>(cell[2]) * size_y + cell[1]) * size_x + cell[0];
+      row = levels.grids[level][cell_index];
+    }
+    // Rows outside 1 to V do not hold a voxel and read as empty
+    feature_rows[i] = row >= 1 && row <= levels.num_voxels[level] ? row : 0;
   }
   const float * anchor_weights = weights + anchor * num_samples * num_groups;
   for (std::int32_t i = threadIdx.x; i < num_samples * num_groups; i += blockDim.x) {
@@ -105,7 +112,7 @@ __global__ void sparse_deformable_aggregation_kernel(
     float sum = 0.0f;
     float occupied_weight = 0.0f;
     for (std::int32_t sample = 0; sample < num_samples; ++sample) {
-      const T * features = static_cast<const T *>(levels.features[sample / num_points]);
+      const T * features = levels.features[sample / num_points];
       float sample_sum = 0.0f;
       float sample_occupied_weight = 0.0f;
       for (std::int32_t corner = 0; corner < kCorners; ++corner) {
@@ -128,25 +135,36 @@ __global__ void sparse_deformable_aggregation_kernel(
 
 }  // namespace
 
+std::size_t sparse_deformable_aggregation_shared_bytes(
+  const std::int32_t num_levels, const std::int32_t num_points, const std::int32_t num_groups)
+{
+  const auto num_samples = static_cast<std::size_t>(num_levels) * num_points;
+  return num_samples * kCorners * (sizeof(std::int32_t) + sizeof(float)) +
+         num_samples * num_groups * sizeof(float);
+}
+
 template <typename T>
 cudaError_t sparse_deformable_aggregation_launch(
-  const float * key_points, const float * weights, const SparseLevels & levels,
+  const float * key_points, const float * weights, const SparseLevels<T> & levels,
   std::int32_t num_anchors, std::int32_t num_points, std::int32_t num_groups,
   std::int32_t num_channels, float min_occupancy, T * output, cudaStream_t stream)
 {
-  const std::int32_t num_samples = levels.num_levels * num_points;
-  const std::size_t shared_bytes = num_samples * kCorners * (sizeof(std::int32_t) + sizeof(float)) +
-                                   num_samples * num_groups * sizeof(float);
+  // A launch without blocks is an invalid configuration, while no anchor simply has nothing to do
+  if (num_anchors == 0) {
+    return cudaSuccess;
+  }
+  const std::size_t shared_bytes =
+    sparse_deformable_aggregation_shared_bytes(levels.num_levels, num_points, num_groups);
   sparse_deformable_aggregation_kernel<T><<<num_anchors, kThreadsPerBlock, shared_bytes, stream>>>(
     key_points, weights, levels, num_points, num_groups, num_channels, min_occupancy, output);
   return cudaGetLastError();
 }
 
 template cudaError_t sparse_deformable_aggregation_launch<float>(
-  const float *, const float *, const SparseLevels &, std::int32_t, std::int32_t, std::int32_t,
-  std::int32_t, float, float *, cudaStream_t);
+  const float *, const float *, const SparseLevels<float> &, std::int32_t, std::int32_t,
+  std::int32_t, std::int32_t, float, float *, cudaStream_t);
 template cudaError_t sparse_deformable_aggregation_launch<half>(
-  const float *, const float *, const SparseLevels &, std::int32_t, std::int32_t, std::int32_t,
-  std::int32_t, float, half *, cudaStream_t);
+  const float *, const float *, const SparseLevels<half> &, std::int32_t, std::int32_t,
+  std::int32_t, std::int32_t, float, half *, cudaStream_t);
 
 }  // namespace autoware::sparse_deformable_aggregation_ops

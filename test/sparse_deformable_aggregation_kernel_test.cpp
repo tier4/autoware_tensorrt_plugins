@@ -41,7 +41,8 @@ using autoware::tensorrt_plugins::test::copy_to_host;
 using autoware::tensorrt_plugins::test::CudaStreamGuard;
 using autoware::tensorrt_plugins::test::DeviceBuffer;
 
-// One sampled level on the host: features with a zero first row and the dense grid of feature rows
+// One sampled level on the host: features whose row 0 is never read and the dense grid of feature
+// rows
 struct HostLevel
 {
   std::array<std::int32_t, 3> grid_dims;
@@ -76,7 +77,8 @@ HostLevel make_level(
 }
 
 // Same math as the training head: trilinear corners, zeros on empty cells, the weighted sum divided
-// by the weight on occupied voxels.
+// by the weight on occupied voxels. Corners outside the grid, including those of non-finite
+// key points, and rows outside 1 to V are empty.
 std::vector<float> reference(
   const std::vector<float> & key_points, const std::vector<float> & weights,
   const std::vector<HostLevel> & levels, const std::array<float, 3> & grid_origin,
@@ -107,16 +109,20 @@ std::vector<float> reference(
         std::array<std::int32_t, 3> cell{};
         for (std::int32_t axis = 0; axis < 3; ++axis) {
           corner_weight *= shift[axis] ? fraction[axis] : 1.0F - fraction[axis];
-          cell[axis] = static_cast<std::int32_t>(base[axis]) + shift[axis];
-          inside &= cell[axis] >= 0 && cell[axis] < level.grid_dims[axis];
+          const float corner_cell = base[axis] + static_cast<float>(shift[axis]);
+          inside = inside && corner_cell >= 0.0F &&
+                   corner_cell < static_cast<float>(level.grid_dims[axis]);
+          cell[axis] = inside ? static_cast<std::int32_t>(corner_cell) : 0;
         }
-        const std::int32_t row =
-          inside ? level.grid
-                     [(static_cast<std::size_t>(cell[2]) * level.grid_dims[1] + cell[1]) *
-                        level.grid_dims[0] +
-                      cell[0]]
-                 : 0;
-        if (row == 0) {
+        if (!inside) {
+          continue;
+        }
+        const std::size_t cell_index =
+          (static_cast<std::size_t>(cell[2]) * level.grid_dims[1] + cell[1]) * level.grid_dims[0] +
+          cell[0];
+        const std::int32_t row = level.grid[cell_index];
+        const auto num_voxels = static_cast<std::int32_t>(level.features.size() / num_channels) - 1;
+        if (row < 1 || row > num_voxels) {
           continue;
         }
         for (std::int32_t channel = 0; channel < num_channels; ++channel) {
@@ -146,6 +152,10 @@ struct LevelSpec
   float occupied_fraction;
 };
 
+// Key points of the first anchor. Far and non-finite key points leave all its samples empty, so the
+// division falls back to min_occupancy and the output is zero.
+enum class FirstAnchor { kRegular, kFar, kNaN };
+
 struct AggregationCase
 {
   std::string name;
@@ -154,9 +164,9 @@ struct AggregationCase
   std::int32_t num_groups;
   std::int32_t num_channels;
   bool half_features;
-  // The keypoints of the first anchor lie far outside every grid, so all its samples are empty and
-  // the division falls back to min_occupancy.
-  bool empty_first_anchor;
+  FirstAnchor first_anchor;
+  // Some cells hold a negative row or a row past V, which read as empty
+  bool out_of_range_rows;
 };
 
 std::ostream & operator<<(std::ostream & stream, const AggregationCase & test_case)
@@ -166,6 +176,8 @@ std::ostream & operator<<(std::ostream & stream, const AggregationCase & test_ca
 
 const std::vector<LevelSpec> kTwoLevels{{{16, 16, 4}, 0.4F, 0.3F}, {{8, 8, 2}, 0.8F, 0.5F}};
 const std::vector<LevelSpec> kOneLevel{{{16, 16, 4}, 0.4F, 0.3F}};
+const std::vector<LevelSpec> kThreeLevels{
+  {{16, 16, 4}, 0.4F, 0.3F}, {{8, 8, 2}, 0.8F, 0.5F}, {{4, 4, 1}, 1.6F, 0.7F}};
 
 class SparseDeformableAggregationKernelTest : public ::testing::TestWithParam<AggregationCase>
 {
@@ -188,7 +200,7 @@ std::vector<float> run_kernel(
 
   std::vector<std::unique_ptr<DeviceBuffer<T>>> features_d;
   std::vector<std::unique_ptr<DeviceBuffer<std::int32_t>>> grids_d;
-  SparseLevels sparse_levels{};
+  SparseLevels<T> sparse_levels{};
   sparse_levels.num_levels = static_cast<std::int32_t>(levels.size());
   std::copy(grid_origin.begin(), grid_origin.end(), sparse_levels.grid_origin);
   for (std::size_t index = 0; index < levels.size(); ++index) {
@@ -202,6 +214,8 @@ std::vector<float> run_kernel(
     copy_to_device(features_d.back()->get(), features);
     copy_to_device(grids_d.back()->get(), level.grid);
     sparse_levels.features[index] = features_d.back()->get();
+    sparse_levels.num_voxels[index] =
+      static_cast<std::int32_t>(level.features.size() / test_case.num_channels) - 1;
     sparse_levels.grids[index] = grids_d.back()->get();
     std::copy(level.grid_dims.begin(), level.grid_dims.end(), sparse_levels.grid_dims[index]);
     sparse_levels.voxel_sizes[index] = level.voxel_size;
@@ -236,16 +250,26 @@ TEST_P(SparseDeformableAggregationKernelTest, MatchesCpuReference)
     levels.push_back(make_level(
       spec.grid_dims, spec.voxel_size, test_case.num_channels, spec.occupied_fraction,
       test_case.half_features, rng));
+    if (test_case.out_of_range_rows) {
+      auto & level = levels.back();
+      const auto num_voxels =
+        static_cast<std::int32_t>(level.features.size() / test_case.num_channels) - 1;
+      for (std::size_t cell = 0; cell < level.grid.size(); cell += 3) {
+        level.grid[cell] = cell % 2 == 0 ? -5 : num_voxels + 7;
+      }
+    }
   }
   const auto num_levels = static_cast<std::int32_t>(levels.size());
 
-  // Keypoints spread past the grid border so that some corners fall outside
+  // Key points spread past the grid border so that some corners fall outside
   std::uniform_real_distribution<float> xy(-3.6F, 3.6F);
   std::uniform_real_distribution<float> z(-1.2F, 0.8F);
   std::vector<float> key_points;
   for (std::int32_t i = 0; i < num_anchors * test_case.num_points; ++i) {
-    if (test_case.empty_first_anchor && i < test_case.num_points) {
-      key_points.insert(key_points.end(), {100.0F, -100.0F, 50.0F});
+    if (test_case.first_anchor == FirstAnchor::kFar && i < test_case.num_points) {
+      key_points.insert(key_points.end(), {1e30F, -100.0F, 50.0F});
+    } else if (test_case.first_anchor == FirstAnchor::kNaN && i < test_case.num_points) {
+      key_points.insert(key_points.end(), {std::nanf(""), 0.0F, 0.0F});
     } else {
       key_points.insert(key_points.end(), {xy(rng), xy(rng), z(rng)});
     }
@@ -274,7 +298,7 @@ TEST_P(SparseDeformableAggregationKernelTest, MatchesCpuReference)
     EXPECT_NEAR(actual[index], expected[index], tolerance * (1.0F + std::abs(expected[index])))
       << "index=" << index;
   }
-  if (test_case.empty_first_anchor) {
+  if (test_case.first_anchor != FirstAnchor::kRegular) {
     for (std::int32_t channel = 0; channel < test_case.num_channels; ++channel) {
       EXPECT_EQ(actual[channel], 0.0F) << "channel=" << channel;
     }
@@ -284,13 +308,35 @@ TEST_P(SparseDeformableAggregationKernelTest, MatchesCpuReference)
 INSTANTIATE_TEST_SUITE_P(
   Configurations, SparseDeformableAggregationKernelTest,
   ::testing::Values(
-    AggregationCase{"TwoLevels", kTwoLevels, 5, 4, 32, false, false},
-    AggregationCase{"TwoLevelsHalf", kTwoLevels, 5, 4, 32, true, false},
-    AggregationCase{"SingleLevel", kOneLevel, 5, 4, 32, false, false},
-    AggregationCase{"OneChannelPerGroup", kTwoLevels, 3, 32, 32, false, false},
-    AggregationCase{"SingleGroup", kTwoLevels, 5, 1, 32, false, false},
-    AggregationCase{"EmptyAnchor", kTwoLevels, 5, 4, 32, false, true},
-    AggregationCase{"EmptyAnchorHalf", kTwoLevels, 5, 4, 32, true, true}),
+    AggregationCase{"TwoLevels", kTwoLevels, 5, 4, 32, false, FirstAnchor::kRegular, false},
+    AggregationCase{"TwoLevelsHalf", kTwoLevels, 5, 4, 32, true, FirstAnchor::kRegular, false},
+    AggregationCase{"SingleLevel", kOneLevel, 5, 4, 32, false, FirstAnchor::kRegular, false},
+    AggregationCase{
+      "OneChannelPerGroup", kTwoLevels, 3, 32, 32, false, FirstAnchor::kRegular, false},
+    AggregationCase{"SingleGroup", kTwoLevels, 5, 1, 32, false, FirstAnchor::kRegular, false},
+    AggregationCase{"EmptyAnchor", kTwoLevels, 5, 4, 32, false, FirstAnchor::kFar, false},
+    AggregationCase{"EmptyAnchorHalf", kTwoLevels, 5, 4, 32, true, FirstAnchor::kFar, false},
+    AggregationCase{"NaNAnchor", kTwoLevels, 5, 4, 32, false, FirstAnchor::kNaN, false},
+    AggregationCase{"OutOfRangeRows", kTwoLevels, 5, 4, 32, false, FirstAnchor::kRegular, true},
+    // 3 * 13 * 8 = 312 corner samples and 256 or 512 channels take the strided loops of the block
+    AggregationCase{
+      "DeploymentShape", kThreeLevels, 13, 8, 256, false, FirstAnchor::kRegular, false},
+    AggregationCase{
+      "DeploymentShapeWide", kThreeLevels, 13, 8, 512, false, FirstAnchor::kRegular, false},
+    AggregationCase{
+      "DeploymentShapeHalf", kThreeLevels, 13, 8, 256, true, FirstAnchor::kRegular, false}),
   [](const ::testing::TestParamInfo<AggregationCase> & info) { return info.param.name; });
+
+TEST(SparseDeformableAggregationKernel, NoAnchorsIsANoOp)
+{
+  SKIP_TEST_IF_CUDA_UNAVAILABLE();
+
+  SparseLevels<float> levels{};
+  levels.num_levels = 1;
+  EXPECT_EQ(
+    sparse_deformable_aggregation_launch<float>(
+      nullptr, nullptr, levels, 0, 13, 8, 256, 0.05F, nullptr, nullptr),
+    cudaSuccess);
+}
 
 }  // namespace
